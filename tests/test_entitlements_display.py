@@ -5,6 +5,7 @@ entitlements endpoint and frontend display are asserted via source
 contracts; behavior lives in unit-tested entitlements.py helpers.
 """
 
+import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,8 +31,42 @@ def test_entitlements_endpoint_uses_server_resolution():
     for secret in ("provider_customer_id", "provider_subscription_id",
                    "service_role", "apikey", "API_FOOTBALL_KEY"):
         assert secret not in block, secret
-    # No client-supplied identity: no user_id/email params or overrides.
-    assert "user_id" not in block
+
+    tree = ast.parse(src)
+    handler = next(
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "get_caller_entitlements"
+    )
+    assert [arg.arg for arg in handler.args.args] == ["_ent"]
+    dependency = handler.args.defaults[0]
+    assert isinstance(dependency, ast.Call)
+    assert isinstance(dependency.func, ast.Name)
+    assert dependency.func.id == "Depends"
+    assert isinstance(dependency.args[0], ast.Name)
+    assert dependency.args[0].id == "get_entitlements"
+
+    response = next(
+        node for node in ast.walk(handler)
+        if isinstance(node, ast.Return)
+        and isinstance(node.value, ast.Dict)
+    )
+    keys = {
+        key.value for key in response.value.keys
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    }
+    assert keys == {
+        "role", "plan", "subscription_status", "has_subscription",
+        "capabilities", "owner_preview",
+    }
+    assert "user_id" not in keys
+    assert "email" not in keys
+
+    entitlements_src = (ROOT / "entitlements.py").read_text()
+    assert "authorization: Optional[str] = Header(default=None)" in entitlements_src
+    assert "user_id, email = await get_current_user(authorization, supabase)" \
+        in entitlements_src
+    assert "status_code=401" in entitlements_src
 
 
 def test_owner_preview_rule_is_role_only():

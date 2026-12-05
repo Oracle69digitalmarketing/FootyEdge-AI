@@ -673,13 +673,19 @@ def format_predictions(predictions: List[Any]) -> str:
 
 
 def format_matchup_answer(home: str, away: str,
-                          result: Optional[Dict[str, Any]]) -> str:
+                          result: Optional[Dict[str, Any]] = None) -> str:
     """Matchup answer built ONLY from the engine result dict.
 
     None (or a result missing probabilities) is an explicit
     unavailable-data reply — never a fabricated forecast.
     """
     if not isinstance(result, dict):
+        return (f"{home} vs {away}: I don't have verified prediction data "
+                "for that matchup right now.")
+    status = result.get("data_status")
+    eligible = result.get("prediction_eligible")
+    if (type(status) is not str or status != "data_backed" or
+            eligible is not True):
         return (f"{home} vs {away}: I don't have verified prediction data "
                 "for that matchup right now.")
     probs = result.get("probabilities") if isinstance(

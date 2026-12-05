@@ -595,10 +595,19 @@ async def predict_endpoint(
     _ent: EntitlementResult = Depends(require_capability(CAP_PREDICTIONS)),
 ):
     # Genuine usage signal: an entitled user just invoked prediction.
-    record_usage(_ent.user_id, "predictions")
-    from predictor import FootyEdgePredictor
-    predictor = FootyEdgePredictor(football_client=football_client)
-    return await predictor.predict_match(request.home_team, request.away_team, request.odds)
+    # record_usage is best-effort: it never blocks a valid prediction.
+    try:
+        record_usage(_ent.user_id, "predictions")
+    except Exception as exc:
+        logger.error("Usage recording failed: %s", type(exc).__name__)
+    try:
+        from predictor import FootyEdgePredictor
+        predictor = FootyEdgePredictor(football_client=football_client)
+        return await predictor.predict_match(request.home_team, request.away_team, request.odds)
+    except HTTPException:
+        raise
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Prediction data unavailable. Please try again."})
 
 @router.post("/api/analyze-strategy")
 async def analyze_strategy_endpoint(

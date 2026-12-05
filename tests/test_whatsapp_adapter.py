@@ -19,8 +19,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import importlib
 import json
 import logging
+import math
 import sys
 import threading
 import types
@@ -454,10 +456,34 @@ class TestCommands:
         assert res.outcome == "processed"
         assert "don't have verified prediction data" in sender.sent[0][1]
 
+    def test_legacy_engine_shape_fails_closed_through_process(self):
+        store, sender = FakeStore(), FakeSender()
+        self._linked(store)
+        legacy = {"home_prob": 0.55, "draw_prob": 0.25,
+                  "away_prob": 0.20, "confidence": 0.62,
+                  "best_bet_market": "Match Winner",
+                  "best_bet_selection": "Home Win"}
+        runners = Runners(predict_matchup=lambda h, a: legacy)
+        res = _process(
+            store, sender,
+            make_text_payload(mid="wamid.mu2",
+                              text="predict Arsenal vs Chelsea"),
+            runners=runners)
+        assert res.outcome == "processed"
+        rendered = sender.sent[0][1]
+        assert rendered == (
+            "Arsenal vs Chelsea: I don't have verified prediction data "
+            "for that matchup right now.")
+        assert "%" not in rendered
+        assert "Engine pick" not in rendered
+        assert "Confidence" not in rendered
+
     def test_engine_numbers_rendered_verbatim(self):
         from whatsapp_adapter import format_matchup_answer
         out = format_matchup_answer("A", "B",
-                                    {"home_prob": 0.5, "draw_prob": 0.25,
+                                    {"data_status": "data_backed",
+                                     "prediction_eligible": True,
+                                     "home_prob": 0.5, "draw_prob": 0.25,
                                      "away_prob": 0.25, "confidence": 0.6,
                                      "best_bet_selection": "Home Win",
                                      "best_bet_market": "1x2"})
@@ -1529,6 +1555,204 @@ class TestAtomicClaim:
 # 11. Predictor integration against the real engine interface.
 # --------------------------------------------------------------------------
 
+def _load_predictor_module(monkeypatch):
+    try:
+        importlib.import_module("httpx")
+    except ImportError:
+        monkeypatch.setitem(sys.modules, "httpx", types.ModuleType("httpx"))
+    try:
+        importlib.import_module("scipy.stats")
+    except ImportError:
+        import numpy as np
+
+        def poisson_pmf(values, mean):
+            counts = np.asarray(values)
+            log_factorials = np.array([
+                math.lgamma(float(count) + 1.0) for count in counts
+            ])
+            return np.exp(-mean + counts * np.log(mean) - log_factorials)
+
+        scipy = types.ModuleType("scipy")
+        stats = types.ModuleType("scipy.stats")
+        stats.poisson = types.SimpleNamespace(pmf=poisson_pmf)
+        scipy.stats = stats
+        monkeypatch.setitem(sys.modules, "scipy", scipy)
+        monkeypatch.setitem(sys.modules, "scipy.stats", stats)
+    return importlib.import_module("predictor")
+
+
+class _PredictorDb(_Cells):
+    def __bool__(self):
+        return True
+
+
+def _predictor_db(teams=(), matches=()):
+    return _PredictorDb({
+        "teams": list(teams),
+        "team_aliases": [],
+        "team_identity_sources": [],
+        "matches": list(matches),
+    })
+
+
+def _predictor_matches(home_id, away_id, count=3, only_home=False):
+    rows = []
+    for index in range(count):
+        if only_home:
+            team_id, opponent_id = home_id, away_id + 1
+            home_goals, away_goals = 2 + (index % 2), 1 + (index % 3)
+        elif index % 2 == 0:
+            team_id, opponent_id = home_id, away_id
+            home_goals, away_goals = 2 + (index % 2), 1 + (index % 3)
+        else:
+            team_id, opponent_id = away_id, home_id
+            home_goals, away_goals = 1 + (index % 3), 2 + (index % 2)
+        rows.append({
+            "home_team_id": team_id,
+            "away_team_id": opponent_id,
+            "match_date": f"2026-01-{index + 1:02d}T20:00:00",
+            "home_goals": home_goals,
+            "away_goals": away_goals,
+        })
+    return rows
+
+
+def _recording_predictor(engine_mod, supabase):
+    from agents.goal_distribution_agent import GoalDistributionAgent
+    from agents.kelly_agent import KellyAgent
+    from agents.player_impact import PlayerImpactAgent
+    from agents.tactical_agent import TacticalAgent
+    from agents.team_strength import TeamStrengthAgent
+
+    engine = engine_mod.FootyEdgePredictor.__new__(
+        engine_mod.FootyEdgePredictor)
+    engine.supabase = supabase
+    engine.football_client = types.SimpleNamespace(
+        get_matches_by_date=lambda day: {"response": []})
+    real_agent = TeamStrengthAgent(supabase_client=supabase)
+    seen = []
+
+    async def assess(team_name, matches, team_id=None, **kwargs):
+        seen.append((team_name, team_id))
+        return await real_agent.assess(
+            team_name, matches, team_id=team_id, **kwargs)
+
+    engine.team_strength_agent = types.SimpleNamespace(assess=assess)
+    engine.tactical_agent = TacticalAgent()
+    engine.player_agent = PlayerImpactAgent(
+        football_client=engine.football_client, team_agent=real_agent)
+    engine.goal_agent = GoalDistributionAgent()
+    engine.kelly_agent = KellyAgent()
+    return engine, seen
+
+
+_UNAVAILABLE_MESSAGE = (
+    "I don't have verified prediction data for that matchup right now.")
+
+
+def _eligible_matchup_result(**overrides):
+    result = {
+        "data_status": "data_backed",
+        "prediction_eligible": True,
+        "home_prob": 0.55,
+        "draw_prob": 0.25,
+        "away_prob": 0.20,
+        "confidence": 0.62,
+        "best_bet_market": "Match Winner",
+        "best_bet_selection": "Home Win",
+        "best_bet_odds": 2.0,
+        "ev": 0.25,
+        "tier": "Solid",
+        "recommended_stake_percentage": 2.5,
+        "probabilities": {"home": 0.55, "draw": 0.25, "away": 0.20},
+    }
+    result.update(overrides)
+    return result
+
+
+def _without_provenance(*keys):
+    result = _eligible_matchup_result()
+    for key in keys:
+        result.pop(key, None)
+    return result
+
+
+class TestMatchupProvenanceFailClosed:
+    @staticmethod
+    def _assert_unavailable(rendered, home="A", away="B"):
+        assert rendered == f"{home} vs {away}: {_UNAVAILABLE_MESSAGE}"
+        for token in ("%", "Confidence", "Engine pick", "Match Winner",
+                      "Home Win", "2.0", "0.25", "Solid", "2.5"):
+            assert token not in rendered
+
+    def test_explicit_eligible_result_renders_existing_forecast(self):
+        from whatsapp_adapter import format_matchup_answer
+        rendered = format_matchup_answer("A", "B", _eligible_matchup_result())
+        assert rendered == (
+            "A vs B:\n"
+            "Home 55% / Draw 25% / Away 20%\n"
+            "Engine pick: Home Win (Match Winner)\n"
+            "Confidence: 62%")
+
+    def test_explicit_eligible_probability_mapping_preserved(self):
+        from whatsapp_adapter import format_matchup_answer
+        result = _eligible_matchup_result()
+        for key in ("home_prob", "draw_prob", "away_prob"):
+            result.pop(key)
+        rendered = format_matchup_answer("A", "B", result)
+        assert "Home 55% / Draw 25% / Away 20%" in rendered
+
+    @pytest.mark.parametrize("result", [
+        _without_provenance("data_status"),
+        _without_provenance("prediction_eligible"),
+        _without_provenance("data_status", "prediction_eligible"),
+        _eligible_matchup_result(data_status="degraded",
+                                 prediction_eligible=True),
+        _eligible_matchup_result(data_status="data_backed",
+                                 prediction_eligible=False),
+        _eligible_matchup_result(data_status="unknown"),
+        _eligible_matchup_result(prediction_eligible=None),
+        _eligible_matchup_result(prediction_eligible="true"),
+        _eligible_matchup_result(prediction_eligible=1),
+        _eligible_matchup_result(data_status=1),
+        _eligible_matchup_result(data_status=["data_backed"]),
+        _eligible_matchup_result(prediction_eligible=[]),
+        _eligible_matchup_result(prediction_eligible={}),
+        {},
+        {"home_prob": 0.5, "draw_prob": 0.2, "away_prob": 0.3,
+         "confidence": 0.6, "probabilities": {"home": 0.5, "draw": 0.2,
+                                              "away": 0.3}},
+    ])
+    def test_rejects_missing_invalid_or_legacy_provenance(self, result):
+        from whatsapp_adapter import format_matchup_answer
+        self._assert_unavailable(format_matchup_answer("A", "B", result))
+
+    def test_missing_result_argument_fails_closed(self):
+        from whatsapp_adapter import format_matchup_answer
+        self._assert_unavailable(format_matchup_answer("A", "B"))
+
+    def test_none_result_fails_closed(self):
+        from whatsapp_adapter import format_matchup_answer
+        self._assert_unavailable(format_matchup_answer("A", "B", None))
+
+    def test_answer_free_text_with_production_runner_fails_closed(
+            self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        engine, seen = _recording_predictor(engine_mod, None)
+
+        async def production_runner(home, away):
+            return await engine.predict_match(home, away, {})
+
+        identity = wa.WhatsAppIdentity(
+            "u-1", "pro", capabilities=frozenset({"predictions"}))
+        runners = wa.Runners(predict_matchup=production_runner)
+        reply, outcome = asyncio.run(wa.answer_free_text(
+            "predict Arsenal vs Chelsea", identity, runners))
+        assert outcome == "processed"
+        assert seen == []
+        self._assert_unavailable(reply, "Arsenal", "Chelsea")
+
+
 class TestPredictorIntegration:
     def _predictor_source(self):
         import ast
@@ -1568,7 +1792,9 @@ class TestPredictorIntegration:
 
     def test_format_matches_engine_shape(self):
         from whatsapp_adapter import format_matchup_answer
-        engine_like = {"home_prob": 0.55, "draw_prob": 0.25,
+        engine_like = {"data_status": "data_backed",
+                       "prediction_eligible": True,
+                       "home_prob": 0.55, "draw_prob": 0.25,
                        "away_prob": 0.20, "confidence": 0.62,
                        "best_bet_market": "Match Winner",
                        "best_bet_selection": "Home",
@@ -1581,51 +1807,261 @@ class TestPredictorIntegration:
         assert "don't have verified prediction data" in \
             format_matchup_answer("A", "B", {"home_prob": 0.5})
 
-    def test_real_predictor_with_boundary_mocks(self):
-        pytest.importorskip("httpx")
-        pytest.importorskip("numpy")
-        import asyncio
-        import predictor as engine_mod
+    @staticmethod
+    def _assert_ineligible(result):
+        assert result["data_status"] == "degraded"
+        assert result["prediction_eligible"] is False
+        assert result["ineligible_reasons"]
+        assert result["probabilities"] == {}
+        assert result["home_prob"] is None
+        assert result["draw_prob"] is None
+        assert result["away_prob"] is None
+        assert result["confidence"] is None
+        assert result["value_bets"] == []
+        assert result["best_bet_market"] is None
+        assert result["best_bet_selection"] is None
+        assert result["best_bet_odds"] is None
+        assert result["kelly_percentage"] is None
 
-        async def go():
-            engine = engine_mod.FootyEdgePredictor.__new__(
-                engine_mod.FootyEdgePredictor)
-            # Bypass __init__ (network/supabase wiring): install the same
-            # collaborators __init__ would, with external I/O stubbed at
-            # the boundary only. The prediction math stays real.
-            from agents.team_strength import TeamStrengthAgent
-            from agents.tactical_agent import TacticalAgent
-            from agents.player_impact import PlayerImpactAgent
-            from agents.goal_distribution_agent import GoalDistributionAgent
-            from agents.kelly_agent import KellyAgent
-            engine.supabase = None
-            engine.football_client = types.SimpleNamespace(
-                get_matches_by_date=lambda day: {"response": []})
+    def test_predictor_uses_canonical_ids_when_supabase_available(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        from team_identity import CANONICAL_TEAMS, generate_canonical_id
+        home_id = CANONICAL_TEAMS["Arsenal"]
+        away_id = generate_canonical_id("Chelsea")
+        db = _predictor_db(
+            teams=[
+                {"id": home_id, "name": "Arsenal"},
+                {"id": away_id, "name": "Chelsea"},
+            ],
+            matches=_predictor_matches(home_id, away_id),
+        )
+        engine, seen = _recording_predictor(engine_mod, db)
+        result = asyncio.run(engine.predict_match("Arsenal", "Chelsea", {}))
+        assert seen == [("Arsenal", home_id), ("Chelsea", away_id)]
+        assert result["home_team"] == "Arsenal"
+        assert result["away_team"] == "Chelsea"
+        assert result["data_status"] == "data_backed"
+        assert result["prediction_eligible"] is True
+        assert result["ineligible_reasons"] == []
+        assert {"home_win", "draw", "away_win"} <= set(result["probabilities"])
+        assert result["confidence"] == \
+            (result["home_prob"] + result["away_prob"]) / 1.5
 
-            async def _no_history(name, limit=40):
-                return []
+    def test_predictor_without_supabase_uses_no_team_ids(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        assert engine_mod.resolve_predictor_team_id("Arsenal", None) == \
+            (None, None)
+        engine, seen = _recording_predictor(engine_mod, None)
+        result = asyncio.run(engine.predict_match("Arsenal", "Chelsea", {}))
+        assert seen == []
+        self._assert_ineligible(result)
+        assert "home_identity_unresolved" in result["ineligible_reasons"]
+        assert "away_identity_unresolved" in result["ineligible_reasons"]
+        assert "home_history_missing" in result["ineligible_reasons"]
+        assert "away_history_missing" in result["ineligible_reasons"]
 
-            engine.get_team_matches = _no_history
-            engine.team_strength_agent = TeamStrengthAgent(
-                supabase_client=None)
-            engine.tactical_agent = TacticalAgent()
-            engine.player_agent = PlayerImpactAgent(
-                football_client=engine.football_client,
-                team_agent=engine.team_strength_agent)
-            engine.goal_agent = GoalDistributionAgent()
-            engine.kelly_agent = KellyAgent()
-            return await engine.predict_match("Arsenal", "Chelsea", {})
+    def test_predictor_identity_failure_never_fabricates_ids(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        db = _predictor_db()
+        before = {
+            name: [dict(row) for row in rows]
+            for name, rows in db._tables.items()
+        }
+        engine, seen = _recording_predictor(engine_mod, db)
+        result = asyncio.run(engine.predict_match(
+            "Nottingham Forest", "Nott'm Forest", {}))
+        assert seen == []
+        assert db._tables == before
+        assert "home_team_id" not in result
+        assert "away_team_id" not in result
+        self._assert_ineligible(result)
 
-        result = asyncio.run(go())
-        assert isinstance(result, dict)
-        for key in ("home_prob", "draw_prob", "away_prob", "probabilities",
-                    "confidence", "best_bet_market", "best_bet_selection"):
-            assert key in result, key
-        assert isinstance(result["probabilities"], dict)
+    def test_predictor_missing_history_is_ineligible(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        from team_identity import CANONICAL_TEAMS, generate_canonical_id
+        home_id = CANONICAL_TEAMS["Arsenal"]
+        away_id = generate_canonical_id("Chelsea")
+        db = _predictor_db(teams=[
+            {"id": home_id, "name": "Arsenal"},
+            {"id": away_id, "name": "Chelsea"},
+        ])
+        engine, seen = _recording_predictor(engine_mod, db)
+        result = asyncio.run(engine.predict_match("Arsenal", "Chelsea", {}))
+        assert seen == []
+        self._assert_ineligible(result)
+        assert "home_history_missing" in result["ineligible_reasons"]
+        assert "away_history_missing" in result["ineligible_reasons"]
+
+    def test_predictor_insufficient_history_is_ineligible(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        from team_identity import CANONICAL_TEAMS, generate_canonical_id
+        home_id = CANONICAL_TEAMS["Arsenal"]
+        away_id = generate_canonical_id("Chelsea")
+        db = _predictor_db(
+            teams=[
+                {"id": home_id, "name": "Arsenal"},
+                {"id": away_id, "name": "Chelsea"},
+            ],
+            matches=_predictor_matches(home_id, away_id, count=2),
+        )
+        engine, seen = _recording_predictor(engine_mod, db)
+        result = asyncio.run(engine.predict_match("Arsenal", "Chelsea", {}))
+        assert seen == []
+        self._assert_ineligible(result)
+        assert "home_history_insufficient" in result["ineligible_reasons"]
+        assert "away_history_insufficient" in result["ineligible_reasons"]
+
+    def test_predictor_one_sided_history_is_ineligible(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        from team_identity import CANONICAL_TEAMS, generate_canonical_id
+        home_id = CANONICAL_TEAMS["Arsenal"]
+        away_id = generate_canonical_id("Chelsea")
+        db = _predictor_db(
+            teams=[
+                {"id": home_id, "name": "Arsenal"},
+                {"id": away_id, "name": "Chelsea"},
+            ],
+            matches=_predictor_matches(home_id, away_id, only_home=True),
+        )
+        engine, seen = _recording_predictor(engine_mod, db)
+        result = asyncio.run(engine.predict_match("Arsenal", "Chelsea", {}))
+        assert seen == []
+        self._assert_ineligible(result)
+        assert "one_sided_data" in result["ineligible_reasons"]
+        assert "away_history_missing" in result["ineligible_reasons"]
+
+    def test_real_predictor_with_boundary_mocks(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        engine, seen = _recording_predictor(engine_mod, None)
+        result = asyncio.run(engine.predict_match("Arsenal", "Chelsea", {}))
+        assert seen == []
+        self._assert_ineligible(result)
+        from whatsapp_adapter import format_matchup_answer
+        rendered = format_matchup_answer("Arsenal", "Chelsea", result)
+        assert rendered == (
+            "Arsenal vs Chelsea: I don't have verified prediction data "
+            "for that matchup right now.")
+        assert "%" not in rendered
+        assert "Engine pick" not in rendered
+        assert "Confidence" not in rendered
+
+    def test_format_matchup_answer_rejects_explicit_ineligible_result(self):
+        from whatsapp_adapter import format_matchup_answer
+        result = {
+            "home_prob": 0.55,
+            "draw_prob": 0.25,
+            "away_prob": 0.20,
+            "confidence": 0.62,
+            "probabilities": {"home_win": 0.55, "draw": 0.25,
+                              "away_win": 0.20},
+            "best_bet_market": "Match Winner",
+            "best_bet_selection": "Home",
+            "data_status": "degraded",
+            "prediction_eligible": False,
+            "ineligible_reasons": ["home_history_insufficient"],
+            "value_bets": [],
+        }
+        rendered = format_matchup_answer("Arsenal", "Chelsea", result)
+        assert rendered == (
+            "Arsenal vs Chelsea: I don't have verified prediction data "
+            "for that matchup right now.")
+        assert "%" not in rendered
+        assert "Engine pick" not in rendered
+        assert "Confidence" not in rendered
+
+    def test_find_all_value_bets_skips_ineligible_prediction(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        engine = engine_mod.FootyEdgePredictor.__new__(
+            engine_mod.FootyEdgePredictor)
+
+        async def get_matches(day):
+            return {"response": [{
+                "teams": {"home": {"name": "Arsenal"},
+                          "away": {"name": "Chelsea"}},
+                "live_odds": {"home_win": 3.0},
+            }]}
+
+        engine.football_client = types.SimpleNamespace(
+            get_matches_by_date=get_matches)
+        attempts = []
+        ineligible = {
+            "data_status": "degraded",
+            "prediction_eligible": False,
+            "ineligible_reasons": ["home_identity_unresolved"],
+            "value_bets": [{"market_name": "Match Winner",
+                            "selection": "Home", "odds": 3.0}],
+        }
+
+        async def fake_predict(home, away, odds):
+            attempts.append((home, away, odds))
+            return ineligible
+
+        engine.predict_match = fake_predict
+        assert asyncio.run(engine.find_all_value_bets()) == []
+        assert attempts == [("Arsenal", "Chelsea", {"home_win": 3.0})]
+
+    def test_analyze_custom_bet_does_not_regenerate_from_ineligible_result(
+            self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        engine = engine_mod.FootyEdgePredictor.__new__(
+            engine_mod.FootyEdgePredictor)
+        ineligible = {
+            "data_status": "degraded",
+            "prediction_eligible": False,
+            "ineligible_reasons": ["away_history_missing"],
+            "probabilities": {"home_win": 0.55},
+        }
+
+        async def fake_predict(home, away, odds):
+            return ineligible
+
+        engine.predict_match = fake_predict
+        result = asyncio.run(engine.analyze_custom_bet(
+            "Arsenal", "Chelsea", "Match Winner", "Arsenal", 2.0))
+        assert result["data_status"] == "degraded"
+        assert result["prediction_eligible"] is False
+        assert result["ineligible_reasons"] == ["away_history_missing"]
+        assert result["our_probability"] is None
+        assert result["ev"] is None
+        assert result["tier"] is None
+        assert result["recommended_stake_percentage"] is None
+
+    def test_eligible_prediction_retains_existing_calculations(self, monkeypatch):
+        engine_mod = _load_predictor_module(monkeypatch)
+        from team_identity import CANONICAL_TEAMS, generate_canonical_id
+        home_id = CANONICAL_TEAMS["Arsenal"]
+        away_id = generate_canonical_id("Chelsea")
+        db = _predictor_db(
+            teams=[
+                {"id": home_id, "name": "Arsenal"},
+                {"id": away_id, "name": "Chelsea"},
+            ],
+            matches=_predictor_matches(home_id, away_id),
+        )
+        engine, seen = _recording_predictor(engine_mod, db)
+        result = asyncio.run(engine.predict_match("Arsenal", "Chelsea", {}))
+        assert result["prediction_eligible"] is True
+        assert result["data_status"] == "data_backed"
+        assert {"home_win", "draw", "away_win"} <= set(result["probabilities"])
+        assert result["confidence"] == \
+            (result["home_prob"] + result["away_prob"]) / 1.5
+
+        custom_bet = asyncio.run(engine.analyze_custom_bet(
+            "Arsenal", "Chelsea", "Match Winner", "Arsenal", 2.0))
+        expected_prob = result["probabilities"]["home_win"]
+        expected_ev = expected_prob * 2.0 - 1
+        assert custom_bet["our_probability"] == expected_prob
+        assert custom_bet["ev"] == expected_ev
+        assert custom_bet["tier"] == \
+            ("Hot 🔥" if expected_ev > 0.15 else "Solid")
+        assert custom_bet["recommended_stake_percentage"] == \
+            max(1.0, min(10.0, expected_ev * 15))
+
         from whatsapp_adapter import format_matchup_answer
         rendered = format_matchup_answer("Arsenal", "Chelsea", result)
         assert "Arsenal vs Chelsea" in rendered
         assert "%" in rendered
+        assert "Engine pick" in rendered
 
 
 # --------------------------------------------------------------------------

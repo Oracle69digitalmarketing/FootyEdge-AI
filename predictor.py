@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 # provider feed. No stable external team IDs exist at this boundary, so
 # resolution is by canonical/alias identity and unknown teams fail closed.
 PREDICTOR_TEAM_SOURCE = "internal"
+MIN_PREDICTION_HISTORY = 3
+DATA_STATUS_DATA_BACKED = "data_backed"
+DATA_STATUS_DEGRADED = "degraded"
 
 
 def resolve_predictor_team_id(team_name, supabase, source=PREDICTOR_TEAM_SOURCE,
@@ -41,6 +44,8 @@ def resolve_predictor_team_id(team_name, supabase, source=PREDICTOR_TEAM_SOURCE,
     hold a stable provider ID; the predictor's own call sites leave it
     None (no IDs exist at this boundary).
     """
+    if supabase is None:
+        return None, None
     try:
         return resolve_canonical_id_db(
             team_name, source=source, supabase=supabase,
@@ -49,6 +54,53 @@ def resolve_predictor_team_id(team_name, supabase, source=PREDICTOR_TEAM_SOURCE,
     except ValueError as e:
         logger.warning(f"Predictor team identity unresolved for {team_name!r}: {e}")
         return None, None
+
+
+def _prediction_provenance(home_id, away_id, home_matches, away_matches):
+    reasons = []
+    if home_id is None:
+        reasons.append("home_identity_unresolved")
+    if away_id is None:
+        reasons.append("away_identity_unresolved")
+    if not home_matches:
+        reasons.append("home_history_missing")
+    elif len(home_matches) < MIN_PREDICTION_HISTORY:
+        reasons.append("home_history_insufficient")
+    if not away_matches:
+        reasons.append("away_history_missing")
+    elif len(away_matches) < MIN_PREDICTION_HISTORY:
+        reasons.append("away_history_insufficient")
+    if bool(home_matches) != bool(away_matches):
+        reasons.append("one_sided_data")
+    eligible = not reasons
+    status = DATA_STATUS_DATA_BACKED if eligible else DATA_STATUS_DEGRADED
+    return status, eligible, reasons
+
+
+def _ineligible_prediction_result(home_team, away_team, reasons):
+    return {
+        "home_team": home_team,
+        "away_team": away_team,
+        "data_status": DATA_STATUS_DEGRADED,
+        "prediction_eligible": False,
+        "ineligible_reasons": list(reasons),
+        "home_xg": None,
+        "away_xg": None,
+        "home_prob": None,
+        "draw_prob": None,
+        "away_prob": None,
+        "kelly_percentage": None,
+        "over_2_5_prob": None,
+        "btts_prob": None,
+        "probabilities": {},
+        "value_bets": [],
+        "confidence": None,
+        "best_bet_market": None,
+        "best_bet_selection": None,
+        "best_bet_odds": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
 
 class FootyEdgePredictor:
     
@@ -130,6 +182,8 @@ class FootyEdgePredictor:
 
             try:
                 prediction = await self.predict_match(home_team, away_team, odds)
+                if prediction.get("prediction_eligible") is not True:
+                    continue
                 if prediction.get('value_bets'):
                     for bet in prediction['value_bets']:
                         bet['home_team'] = home_team
@@ -146,6 +200,11 @@ class FootyEdgePredictor:
 
         home_matches = await self.get_team_matches(home_team)
         away_matches = await self.get_team_matches(away_team)
+
+        data_status, prediction_eligible, reasons = _prediction_provenance(
+            home_id, away_id, home_matches, away_matches)
+        if prediction_eligible is not True or data_status != DATA_STATUS_DATA_BACKED:
+            return _ineligible_prediction_result(home_team, away_team, reasons)
 
         home_strength = await self.team_strength_agent.assess(home_team, home_matches, team_id=home_id)
         away_strength = await self.team_strength_agent.assess(away_team, away_matches, team_id=away_id)
@@ -199,6 +258,9 @@ class FootyEdgePredictor:
         return {
             "home_team": home_team,
             "away_team": away_team,
+            "data_status": data_status,
+            "prediction_eligible": prediction_eligible,
+            "ineligible_reasons": [],
             "home_xg": home_xG,
             "away_xg": away_xG,
             "home_prob": probs["home_win"],
@@ -218,13 +280,112 @@ class FootyEdgePredictor:
 
     async def analyze_custom_bet(self, home_team: str, away_team: str, market: str, selection: str, odds: float) -> Dict:
         prediction = await self.predict_match(home_team, away_team, {})
-        probs = prediction.get('probabilities', {})
-        prob = 0.333
-        if market == "Match Winner":
-            if selection == home_team: prob = probs.get('home_win', 0.33)
-            elif selection == away_team: prob = probs.get('away_win', 0.33)
-            else: prob = probs.get('draw', 0.34)
+        base_data_status = prediction.get("data_status", DATA_STATUS_DEGRADED)
+        base_eligible = prediction.get("prediction_eligible") is True
+        base_reasons = list(prediction.get("ineligible_reasons", []))
 
+        invalid_odds = (odds is None or not isinstance(odds, (int, float)) or isinstance(odds, bool)
+                        or not math.isfinite(odds) or odds <= 0)
+
+        if not base_eligible or base_data_status != DATA_STATUS_DATA_BACKED or invalid_odds:
+            reasons = list(base_reasons)
+            if invalid_odds and "invalid_odds" not in reasons:
+                reasons.append("invalid_odds")
+            return {
+                "home_team": home_team,
+                "away_team": away_team,
+                "market": market,
+                "selection": selection,
+                "odds": odds,
+                "data_status": base_data_status,
+                "prediction_eligible": False,
+                "ineligible_reasons": reasons,
+                "our_probability": None,
+                "ev": None,
+                "tier": None,
+                "recommended_stake_percentage": None,
+            }
+        probs = prediction.get('probabilities')
+        if not isinstance(probs, dict):
+            return {
+                "home_team": home_team,
+                "away_team": away_team,
+                "market": market,
+                "selection": selection,
+                "odds": odds,
+                "data_status": base_data_status,
+                "prediction_eligible": False,
+                "ineligible_reasons": base_reasons + ["probabilities_missing"],
+                "our_probability": None,
+                "ev": None,
+                "tier": None,
+                "recommended_stake_percentage": None,
+            }
+        prob = None
+        market_supported = True
+        selection_supported = True
+
+        if market == "Match Winner":
+            if selection == home_team:
+                prob = probs.get("home_win")
+            elif selection == away_team:
+                prob = probs.get("away_win")
+            elif selection in ("Draw", "draw"):
+                prob = probs.get("draw")
+            else:
+                selection_supported = False
+        elif market == "Over/Under 2.5":
+            over_prob = probs.get("Over 2.5")
+            if selection in ("Over 2.5", "Over", "over"):
+                prob = over_prob
+            elif selection in ("Under 2.5", "Under", "under"):
+                if (over_prob is not None and isinstance(over_prob, (int, float)) and not isinstance(over_prob, bool)
+                        and math.isfinite(over_prob) and 0.0 <= over_prob <= 1.0):
+                    prob = 1.0 - over_prob
+                else:
+                    prob = None
+            else:
+                selection_supported = False
+        elif market == "Both Teams to Score":
+            btts_yes = probs.get("BTTS Yes")
+            if selection in ("BTTS Yes", "Yes", "yes"):
+                prob = btts_yes
+            elif selection in ("BTTS No", "No", "no"):
+                if (btts_yes is not None and isinstance(btts_yes, (int, float)) and not isinstance(btts_yes, bool)
+                        and math.isfinite(btts_yes) and 0.0 <= btts_yes <= 1.0):
+                    prob = 1.0 - btts_yes
+                else:
+                    prob = None
+            else:
+                selection_supported = False
+        else:
+            market_supported = False
+
+        ineligible_reasons = list(base_reasons)
+        if not market_supported:
+            ineligible_reasons.append("unsupported_market")
+        elif not selection_supported:
+            ineligible_reasons.append("unsupported_selection")
+
+        if (not market_supported or not selection_supported or prob is None
+                or not isinstance(prob, (int, float)) or isinstance(prob, bool)
+                or not math.isfinite(prob) or prob < 0.0 or prob > 1.0):
+            if market_supported and selection_supported and "probability_unavailable" not in ineligible_reasons:
+                ineligible_reasons.append("probability_unavailable")
+            return {
+                "home_team": home_team,
+                "away_team": away_team,
+                "market": market,
+                "selection": selection,
+                "odds": odds,
+                "data_status": base_data_status,
+                "prediction_eligible": False,
+                "ineligible_reasons": ineligible_reasons,
+                "our_probability": None,
+                "ev": None,
+                "tier": None,
+                "recommended_stake_percentage": None,
+            }
         ev = (prob * odds) - 1
         return {
             "home_team": home_team,
@@ -232,6 +393,9 @@ class FootyEdgePredictor:
             "market": market,
             "selection": selection,
             "odds": odds,
+            "data_status": base_data_status,
+            "prediction_eligible": True,
+            "ineligible_reasons": [],
             "our_probability": prob,
             "ev": ev,
             "tier": "Hot 🔥" if ev > 0.15 else "Solid",
