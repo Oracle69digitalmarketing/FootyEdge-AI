@@ -220,39 +220,112 @@ def run_pipeline():
                         # Calculate Kelly Stake (CR-014)
                         kelly_stake = kelly_agent.calculate_stake(best_prob, actual_odds)
 
-                        # Insert full multi-market probability payload
-                        pred_res = supabase.table("predictions").insert({
-                            "match_id": db_match_id,
-                            "home_team": h_name,
-                            "away_team": a_name,
-                            "home_prob": p_home,
-                            "draw_prob": p_draw,
-                            "away_prob": p_away,
-                            "home_xg": mu_h,
-                            "away_xg": mu_a,
-                            "confidence": best_prob,
-                            "best_bet_market": best_market,
-                            "best_bet_selection": best_selection,
-                            "best_bet_odds": actual_odds,
-                            "kelly_percentage": kelly_stake,
-                            "over_2_5_prob": p_over_25,
-                            "btts_prob": p_btts_yes,
-                            "created_at": datetime.now(timezone.utc).isoformat()
-                        }).execute()
-
                         # CLOSING LINE VALUE TRACKER (CLV)
                         ev_edge = (best_prob * actual_odds) - 1
 
-                        if ev_edge > 0.03 and pred_res.data:
-                            supabase.table("value_bets").insert({
-                                "prediction_id": pred_res.data[0]['id'], "match_id": db_match_id,
-                                "home_team": h_name, "away_team": a_name,
-                                "market": best_market, "selection": best_selection,
-                                "odds": actual_odds, "ev": ev_edge,
+                        a5_dsn = os.environ.get("A5_PIPELINE_DSN")
+                        if a5_dsn:
+                            # A5-D7 Pattern 1: allocation (A) + snapshot
+                            # persistence (B) + dependent domain writes (C)
+                            # in ONE caller-owned PostgreSQL transaction,
+                            # with A5-D4 bounded whole-transaction retry.
+                            # Domain write failure rolls back A+B+C.
+                            import psycopg
+
+                            from prediction_persistence import persist_prediction
+
+                            md = row['match_date']
+                            if getattr(md, "tzinfo", None) is None:
+                                md_utc = md.tz_localize("UTC")
+                            else:
+                                md_utc = md.tz_convert("UTC")
+                            prediction_ts = md_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+                            prediction_payload = {
+                                "timestamp": prediction_ts,
+                                "home_team": h_name,
+                                "away_team": a_name,
+                                "home_prob": p_home,
+                                "draw_prob": p_draw,
+                                "away_prob": p_away,
+                                "home_xg": mu_h,
+                                "away_xg": mu_a,
+                                "best_bet_market": best_market,
+                                "best_bet_selection": best_selection,
+                                "best_bet_odds": actual_odds,
+                                "best_bet_ev": ev_edge,
+                                "confidence": best_prob,
                                 "kelly_percentage": kelly_stake,
-                                "status": "active",
+                                "over_2_5_prob": p_over_25,
+                                "btts_prob": p_btts_yes,
+                            }
+                            value_bet_payload = None
+                            if ev_edge > 0.03:
+                                value_bet_payload = {
+                                    "home_team": h_name,
+                                    "away_team": a_name,
+                                    "market": best_market,
+                                    "selection": best_selection,
+                                    "odds": actual_odds,
+                                    "our_probability": best_prob,
+                                    "ev": ev_edge,
+                                    "kelly_percentage": kelly_stake,
+                                    "status": "active",
+                                }
+
+                            def a5_conn_factory():
+                                return psycopg.connect(a5_dsn, autocommit=False)
+
+                            a5_res = persist_prediction(
+                                conn_factory=a5_conn_factory,
+                                prediction=prediction_payload,
+                                match={"fixture_event_id": str(db_match_id), "match_id": db_match_id},
+                                best_bet_id=db_match_id,
+                                value_bet_payload=value_bet_payload,
+                                provider_outcome="verified",
+                            )
+                            if a5_res.action == "persist":
+                                logger.info(
+                                    f"A5 persist committed: fixture={db_match_id} "
+                                    f"prediction_id={a5_res.prediction_id} "
+                                    f"ref={a5_res.accepted_snapshot_ref.lineage}:v{a5_res.accepted_snapshot_ref.version}"
+                                )
+                            elif a5_res.action == "noop":
+                                logger.info(f"A5 duplicate detected (no-op): fixture={db_match_id} existing v{a5_res.accepted_snapshot_ref.version}")
+                            else:
+                                logger.error(f"A5 persist rejected (no write): fixture={db_match_id} reason={a5_res.failure_reason}")
+                        else:
+                            # Legacy independent-write path (pre-A5).
+                            # Insert full multi-market probability payload
+                            pred_res = supabase.table("predictions").insert({
+                                "match_id": db_match_id,
+                                "home_team": h_name,
+                                "away_team": a_name,
+                                "home_prob": p_home,
+                                "draw_prob": p_draw,
+                                "away_prob": p_away,
+                                "home_xg": mu_h,
+                                "away_xg": mu_a,
+                                "confidence": best_prob,
+                                "best_bet_market": best_market,
+                                "best_bet_selection": best_selection,
+                                "best_bet_odds": actual_odds,
+                                "kelly_percentage": kelly_stake,
+                                "over_2_5_prob": p_over_25,
+                                "btts_prob": p_btts_yes,
                                 "created_at": datetime.now(timezone.utc).isoformat()
                             }).execute()
+
+                            if ev_edge > 0.03 and pred_res.data:
+                                supabase.table("value_bets").insert({
+                                    "prediction_id": pred_res.data[0]['id'], "match_id": db_match_id,
+                                    "home_team": h_name, "away_team": a_name,
+                                    "market": best_market, "selection": best_selection,
+                                    "odds": actual_odds, "ev": ev_edge,
+                                    "kelly_percentage": kelly_stake,
+                                    "status": "active",
+                                    "created_at": datetime.now(timezone.utc).isoformat()
+                                }).execute()
                 except Exception as fixture_error:
                     logger.error(
                         f"⚠️ Fixture sync warning ({league} | {locals().get('h_name', '?')} vs {locals().get('a_name', '?')}): {fixture_error}"
