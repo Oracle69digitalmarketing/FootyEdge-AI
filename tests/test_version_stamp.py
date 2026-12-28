@@ -15,6 +15,7 @@ Covers A4 Variant B (2026-12-20, Option C):
 """
 
 from pathlib import Path
+from typing import Any, Dict
 
 ROOT = Path(__file__).resolve().parent.parent
 import sys

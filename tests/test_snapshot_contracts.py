@@ -11,6 +11,7 @@ Covers:
 """
 
 from pathlib import Path
+from typing import Any, Dict
 
 ROOT = Path(__file__).resolve().parent.parent
 import sys
