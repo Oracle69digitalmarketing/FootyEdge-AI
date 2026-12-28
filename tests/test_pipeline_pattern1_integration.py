@@ -37,6 +37,7 @@ from prediction_persistence import (
     TransactionPersistenceError,
     persist_prediction,
 )
+from provider_trust import PROVIDER_UNVERIFIED, PROVIDER_VERIFIED, classify_provider_trust
 from snapshots import compute_prediction_content_hash
 
 CONNECTION_KW = dict(host=PGHOST, port=int(PGPORT), dbname=DBNAME, user="postgres")
@@ -119,6 +120,46 @@ def _snapshots(conn):
         "SELECT lineage, snapshot_id, version, content_hash FROM snapshot_versions ORDER BY lineage, version"
     )
     return cur.fetchall()
+
+
+def test_pattern1_classifier_drives_unverified_fail_closed(db):
+    # A5-T3 wiring (B1): the classifier, not a hardcoded literal, decides
+    # provider_outcome. A well-formed payload classifies 'verified'; a feed
+    # corruption (odds at/below the 1.0 decimal floor) classifies
+    # 'unverified', which the allocator gate fails closed on BEFORE any
+    # allocation - no counter, no snapshot, no domain row (Matrix #10).
+    good = _prediction(db)
+    good_outcome, good_failed = classify_provider_trust(str(db), good)
+    assert good_outcome == PROVIDER_VERIFIED
+    assert good_failed == []
+
+    corrupted = dict(good)
+    corrupted["best_bet_odds"] = 1.0  # corrupt feed: no margin, by-definition invalid
+    bad_outcome, bad_failed = classify_provider_trust(str(db), corrupted)
+    assert bad_outcome == PROVIDER_UNVERIFIED
+    assert "best_bet_odds" in bad_failed
+
+    res = persist_prediction(
+        conn_factory=_conn,
+        prediction=corrupted,
+        match={"fixture_event_id": str(db), "match_id": db},
+        best_bet_id=db,
+        value_bet_payload=_value_bet(),
+        provider_outcome=bad_outcome,
+        base_backoff=0.0,
+    )
+    assert res.action == "reject"
+    assert res.committed is False
+    assert res.prediction_id is None
+    assert res.failure_reason == "unverified_provider_result"
+    conn = _conn()
+    try:
+        assert conn.execute("SELECT count(*) FROM version_counters").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM snapshot_versions").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM predictions").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM value_bets").fetchone()[0] == 0
+    finally:
+        conn.close()
 
 
 def test_pattern1_success_commits_prediction_and_value_bet_atomically(db):

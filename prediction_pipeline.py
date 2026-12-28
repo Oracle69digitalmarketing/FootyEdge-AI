@@ -233,6 +233,10 @@ def run_pipeline():
                             import psycopg
 
                             from prediction_persistence import persist_prediction
+                            from provider_trust import (
+                                PROVIDER_VERIFIED,
+                                classify_provider_trust,
+                            )
 
                             md = row['match_date']
                             if getattr(md, "tzinfo", None) is None:
@@ -276,13 +280,24 @@ def run_pipeline():
                             def a5_conn_factory():
                                 return psycopg.connect(a5_dsn, autocommit=False)
 
+                            # A5-T3 (owner-directed): classify the pipeline's own
+                            # result evidence before the write path. Never
+                            # manufactures a verification signal - any missing
+                            # or failing evidence classifies 'unverified', and
+                            # the allocator gate fails closed BEFORE any
+                            # allocation (Matrix #10): no counter advance, no
+                            # rows, no dependent value-bet allocation.
+                            provider_outcome, failed_evidence = classify_provider_trust(
+                                str(db_match_id), prediction_payload
+                            )
+
                             a5_res = persist_prediction(
                                 conn_factory=a5_conn_factory,
                                 prediction=prediction_payload,
                                 match={"fixture_event_id": str(db_match_id), "match_id": db_match_id},
                                 best_bet_id=db_match_id,
                                 value_bet_payload=value_bet_payload,
-                                provider_outcome="verified",
+                                provider_outcome=provider_outcome,
                             )
                             if a5_res.action == "persist":
                                 logger.info(
@@ -293,7 +308,8 @@ def run_pipeline():
                             elif a5_res.action == "noop":
                                 logger.info(f"A5 duplicate detected (no-op): fixture={db_match_id} existing v{a5_res.accepted_snapshot_ref.version}")
                             else:
-                                logger.error(f"A5 persist rejected (no write): fixture={db_match_id} reason={a5_res.failure_reason}")
+                                evidence = f" failed_evidence={','.join(failed_evidence)}" if failed_evidence else ""
+                                logger.error(f"A5 persist rejected (no write): fixture={db_match_id} reason={a5_res.failure_reason}{evidence}")
                         else:
                             # Legacy independent-write path (pre-A5).
                             # Insert full multi-market probability payload
