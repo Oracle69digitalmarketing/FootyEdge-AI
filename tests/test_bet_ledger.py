@@ -185,7 +185,7 @@ def test_stake_zero_is_allowed(ledger):
 
 
 def test_exposure_tracking(ledger):
-    """Pending stakes are tracked in max_exposure_cents."""
+    """Pending stakes are tracked as current pending exposure."""
     # Record two pending recommendations
     kwargs1 = _valid_rec_kwargs(proposed_stake_cents=300)
     kwargs2 = _valid_rec_kwargs(proposed_stake_cents=400)
@@ -194,8 +194,13 @@ def test_exposure_tracking(ledger):
     lid2 = ledger.record_recommendation(**kwargs2)
 
     # Check exposure
-    exposure = ledger.max_exposure_cents
+    exposure = ledger.current_pending_exposure_cents
     assert exposure == 700, f"Expected 700, got {exposure}"
+
+
+def test_pending_exposure_zero_when_empty(ledger):
+    """No pending recommendations -> zero exposure, never None."""
+    assert ledger.current_pending_exposure_cents == 0
 
 
 # --- 5. Settlement ────-------------------------------------------------

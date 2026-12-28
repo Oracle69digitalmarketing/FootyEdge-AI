@@ -56,6 +56,17 @@ class LedgerDB:
         result = self._conn.execute("SELECT value FROM ledger_settings WHERE key = 'max_exposure_cents'").fetchone()
         return result[0] if result and result[0] is not None else None
 
+    @property
+    def current_pending_exposure_cents(self):
+        """Aggregate stake (cents) of recommendations still 'pending'.
+
+        Mirrors the exact query the atomic exposure gate uses inside
+        record_recommendation (SUM of proposed_stake_cents over
+        status='pending'); returns 0 when nothing is pending.
+        """
+        total = self._conn.execute("SELECT SUM(proposed_stake_cents) FROM ledger WHERE status = 'pending'").fetchone()[0]
+        return total if total is not None else 0
+
     def is_duplicate(self, fixture_event_id, market, selection, model_version='unknown', observation_window='unknown', proposed_stake_cents=0):
         row = self._conn.execute("SELECT 1 FROM ledger WHERE fixture_event_id = ? AND market = ? AND selection = ? AND model_version = ? AND observation_window = ? AND proposed_stake_cents = ?", (fixture_event_id, market, selection, model_version, observation_window, proposed_stake_cents)).fetchone()
         return row is not None
