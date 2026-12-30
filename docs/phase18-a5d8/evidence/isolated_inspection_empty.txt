@@ -1,0 +1,81 @@
+SET
+==================== 1. SERVER / DATABASE IDENTITY ====================
+ pg_version |     database     | connected_as | superusers_present |        captured_utc        
+------------+------------------+--------------+--------------------+----------------------------
+ 18.6       | d8_inspect_empty | postgres     | postgres           | 2026-12-29 10:38:03.363143
+(1 row)
+
+================ 2. SUPERBASE MIGRATION HISTORY (as recorded) =========
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:55: NOTICE:  supabase_migrations.schema_migrations: NOT_PRESENT (plain PostgreSQL, not Supabase-managed)
+DO
+================ 3. A5 OBJECT PRESENCE (006/007 applied?) ==============
+ objtype | objnamespace | objname | owners 
+---------+--------------+---------+--------
+(0 rows)
+
+=== 3b. allocate_next definition metadata (definer / search_path) ======
+ proname | definition | owner_role | owner_is_superuser | owner_bypasses_rls 
+---------+------------+------------+--------------------+--------------------
+(0 rows)
+
+====================== 4. ROLE STATE (A5 + pipeline) ==================
+       rolname       | can_login | superuser | bypass_rls | member_of 
+---------------------+-----------+-----------+------------+-----------
+ anon                | f         | f         | f          | 
+ authenticated       | f         | f         | f          | 
+ footyedge_allocator | f         | f         | f          | 
+ footyedge_service   | f         | f         | f          | 
+ postgres            | t         | t         | t          | 
+ service_role        | f         | f         | f          | 
+(6 rows)
+
+================ 5. A5 TABLE PRIVILEGES (per relevant role) ============
+ table_name | role_name | can_select | can_insert | can_update | can_delete 
+------------+-----------+------------+------------+------------+------------
+(0 rows)
+
+=== 5b. allocate_next EXECUTE privileges =================================
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:159: NOTICE:  allocate_next: NOT_PRESENT
+DO
+========================= 6. RLS STATE + POLICIES =====================
+ table_name | rls_enabled | rls_forced 
+------------+-------------+------------
+(0 rows)
+
+ schemaname | tablename | policyname | permissive | roles | cmd | qual | with_check 
+------------+-----------+------------+------------+-------+-----+------+------------
+(0 rows)
+
+==================== 7. A5 REFERENTIAL INTEGRITY ======================
+ conname | definition 
+---------+------------
+(0 rows)
+
+==================== 8. BUSINESS STATE SANITY (READ) ==================
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:208: NOTICE:  version_counters: NOT_APPLIED
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:208: NOTICE:  snapshot_versions: NOT_APPLIED
+DO
+=== 8c. core table row counts (restore baseline reference) =============
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:224: NOTICE:  teams: NOT_PRESENT
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:224: NOTICE:  matches: NOT_PRESENT
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:224: NOTICE:  predictions: NOT_PRESENT
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:224: NOTICE:  value_bets: NOT_PRESENT
+psql:/tmp/opencode/phase18_a5_d8_worktree/supabase/inspection/a5_d8_readonly_inspection.sql:224: NOTICE:  user_bets: NOT_PRESENT
+DO
+======================= 9. STORAGE / OBJECT SIZE ======================
+ relname | total_size 
+---------+------------
+(0 rows)
+
+===================== 10. CONNECTION / POOL SETTINGS ==================
+                name                 | setting | unit |       source       
+-------------------------------------+---------+------+--------------------
+ idle_in_transaction_session_timeout | 0       | ms   | default
+ log_min_duration_statement          | -1      | ms   | default
+ max_connections                     | 100     |      | configuration file
+ shared_buffers                      | 16384   | 8kB  | configuration file
+ statement_timeout                   | 0       | ms   | default
+(5 rows)
+
+SET
+==================== DISCOVERY COMPLETE (read-only) ===================
