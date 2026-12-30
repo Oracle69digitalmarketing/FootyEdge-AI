@@ -4,6 +4,13 @@ httpx
 numpy>=1.24.0
 pandas>=2.0.0
 supabase>=2.3.0
+# A5 transactional allocator driver (D8.1): psycopg3 API (Connection.execute,
+# autocommit=False, Error.sqlstate) as used by prediction_persistence.py /
+# version_stamp.py. [binary] ships prebuilt manylinux wheels so no PostgreSQL
+# client libraries or compiler are needed at build/runtime (python:slim image).
+# The legacy pipeline path (A5_PIPELINE_DSN unset) never opens a psycopg
+# connection; the import stays lazy inside the A5 branch of run_pipeline.
+psycopg[binary]>=3.1,<4.0
 python-telegram-bot==22.8
 python-dotenv
 pytest
