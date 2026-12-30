@@ -241,8 +241,16 @@ def test_not_wired_into_scheduler_cron_or_pipeline():
     assert "verify_apifootball" not in (_REPO / "prediction_pipeline.py").read_text()
     assert "verify_apifootball" not in (_REPO / "render.yaml").read_text()
     assert "verify_apifootball" not in (_REPO / "player_sync.py").read_text()
-    render = (_REPO / "render.yaml").read_text()
-    assert 'startCommand: "python prediction_pipeline.py"' in render
+    # D8.6: the separate Render cron service that ran prediction_pipeline.py
+    # was removed; the in-process scheduler (api.py) is the single owner.
+    # The full single-owner contract is enforced by
+    # tests/test_render_yaml_single_owner.py; here we only record that
+    # render.yaml declares no cron service at all (so nothing pipeline- or
+    # verify-related can be wired into a cron path from the manifest).
+    import yaml as _yaml
+    render = _yaml.safe_load((_REPO / "render.yaml").read_text())
+    assert all(svc.get("type") != "cron" for svc in render.get("services", [])), \
+        "render.yaml must declare no cron service (D8.6 single owner)"
 
 
 def test_report_contains_no_credential(_key):

@@ -22,6 +22,7 @@ load_dotenv()
 from prediction_pipeline import run_pipeline
 from backup_manager import run_database_backup
 from settle_bets import run_settlement
+from a5_observability import a5_mode_info, a5_reachability
 from env_guard import EnvGuardError, require_destructive_approval
 from football_api_client import FootballAPIClient
 from agents.strategy_agent import StrategyAgent
@@ -55,6 +56,40 @@ logger = logging.getLogger("main")
 
 # Scheduler setup
 scheduler = BackgroundScheduler()
+
+# D8.6 — single scheduling owner. The in-process scheduler is the ONLY
+# scheduler for the prediction pipeline (the previous separate Render cron
+# service that ran `python prediction_pipeline.py` at 02:00 was removed from
+# render.yaml; see tests/test_render_yaml_single_owner.py). On Render's free
+# tier a web service can sleep after ~15 min of inactivity, which would let
+# the in-process scheduler silently miss the 02:00 run. A lightweight
+# keepalive pings our own /api/health to keep the process warm.
+# FOOTYEDGE_ENV_KEEPALIVE: "on" | "off".
+#   - Resolved by environment: on by default where the tier can sleep
+#     (FREE, STAGING), and OFF by default in production (which stays warm and
+#     should not issue self-pings).
+#   - An explicit env value always wins the default.
+# Guarded strictly so production is never affected by this knob.
+SLEEP_CAPABLE_ENVIRONMENTS = {"FREE", "STAGING"}
+
+
+def _keepalive_enabled() -> bool:
+    raw = os.environ.get("FOOTYEDGE_ENV_KEEPALIVE")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+    env_name = (os.environ.get("FOOTYEDGE_ENV") or "").strip().upper()
+    return env_name in SLEEP_CAPABLE_ENVIRONMENTS
+
+
+def _health_keepalive():
+    """Best-effort self-ping to /api/health; never raises (fire-and-forget)."""
+    try:
+        import urllib.request
+        base = (os.environ.get("FOOTYEDGE_SELF_BASE_URL") or "").rstrip("/")
+        if base:
+            urllib.request.urlopen(base + "/api/health", timeout=10).close()
+    except Exception as e:  # noqa: BLE001 - keepalive must never break the scheduler
+        logger.warning("keepalive ping failed (non-fatal): %s", e)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -90,6 +125,28 @@ async def lifespan(app: FastAPI):
     # nightly player syncs are disabled while membership data integrity
     # is investigated. Prediction, settlement, and backup jobs above
     # are unchanged.
+
+    # D8.6: keepalive only where the tier can sleep the process (FREE/
+    # STAGING by default; production never registers it). If enabled but no
+    # self base URL is set, log loudly so the operator can see the gap.
+    keepalive_on = _keepalive_enabled()
+    if keepalive_on:
+        if os.environ.get("FOOTYEDGE_SELF_BASE_URL"):
+            scheduler.add_job(
+                _health_keepalive,
+                trigger="interval",
+                minutes=9,
+                id="health_keepalive",
+                replace_existing=True
+            )
+            logger.info("Keepalive registered (9m, env=%s) to hold the "
+                        "in-process scheduler warm.", os.environ.get("FOOTYEDGE_ENV"))
+        else:
+            logger.warning("Keepalive ENABLED but FOOTYEDGE_SELF_BASE_URL is not "
+                           "set; the process may sleep on free tier — set it.")
+    else:
+        logger.info("Keepalive not registered (env=%s; production never keeps "
+                    "itself alive).", os.environ.get("FOOTYEDGE_ENV") or "unset")
 
     scheduler.start()
     yield
@@ -203,11 +260,21 @@ router = APIRouter()
 
 @router.get("/api/health")
 async def health_check():
+    # A5 mode is a verifiable operational state (D8.5): secret-safe from
+    # a5_observability; when A5 is enabled a bounded SELECT-1 probe reports
+    # reachability. An unreachable A5 DSN does NOT make the web service
+    # unhealthy (the web path is independent); it is surfaced as data.
+    a5 = a5_mode_info()
+    if a5["enabled"]:
+        reachable, detail = a5_reachability(os.environ.get("A5_PIPELINE_DSN", ""), timeout=3)
+        a5["reachable"] = reachable
+        a5["detail"] = detail
     return {
         "status": "operational",
         "supabase_connected": not isinstance(supabase, MockSupabase),
         "scheduler_running": scheduler.running,
-        "environment": os.environ.get("FOOTYEDGE_ENV", "production")
+        "environment": os.environ.get("FOOTYEDGE_ENV", "production"),
+        "a5": a5,
     }
 
 @router.get("/api/cron-trigger")

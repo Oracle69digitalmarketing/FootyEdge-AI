@@ -12,6 +12,7 @@ from agents.goal_distribution_agent import GoalDistributionAgent
 from agents.kelly_agent import KellyAgent
 from bet_selection import select_best_bet
 from team_identity import generate_canonical_id, resolve_canonical_id_db
+from a5_observability import sanitize_dsn
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO)
@@ -133,6 +134,14 @@ def compute_ewma_form_factors(df_matches, alpha=0.35):
 def run_pipeline():
     logger.info("🚀 Initiating Production Multi-Market Analytics Optimization Pipeline...")
     render_cache = os.path.join("/tmp", "soccerdata_cache")
+    # D8.5 observability: the cron log states the A5 mode AND finishes with a
+    # machine-greppable per-run A5 outcome summary (persist/noop/rejected/errors).
+    a5_enabled = bool(os.environ.get("A5_PIPELINE_DSN"))
+    a5_dsn_masked = sanitize_dsn(os.environ.get("A5_PIPELINE_DSN") or "")
+    logger.info(
+        f"A5 pipeline mode: {('a5 [dsn=' + a5_dsn_masked + ']') if a5_enabled else 'legacy (A5_PIPELINE_DSN not set)'}"
+    )
+    a5_stats = {"persist": 0, "noop": 0, "rejected": 0, "fixture_errors": 0}
 
     for league in LEAGUES:
         try:
@@ -153,6 +162,7 @@ def run_pipeline():
 
             for _, row in schedule.iterrows():
                 try:
+                    a5_attempt = False  # D8.5: True once the A5 transaction is attempted
                     h_name, a_name = row['home_team'], row['away_team']
                     (h_canonical, h_id), (a_canonical, a_id) = ensure_fixture_teams(
                         h_name, a_name, league, supabase, source=PIPELINE_TEAM_SOURCE
@@ -291,6 +301,7 @@ def run_pipeline():
                                 str(db_match_id), prediction_payload
                             )
 
+                            a5_attempt = True
                             a5_res = persist_prediction(
                                 conn_factory=a5_conn_factory,
                                 prediction=prediction_payload,
@@ -300,16 +311,34 @@ def run_pipeline():
                                 provider_outcome=provider_outcome,
                             )
                             if a5_res.action == "persist":
+                                a5_stats["persist"] += 1
+                                a5_ref = a5_res.accepted_snapshot_ref
+                                a5_hash16 = ((a5_ref.content_hash if a5_ref else "") or "")[:16]
                                 logger.info(
                                     f"A5 persist committed: fixture={db_match_id} "
                                     f"prediction_id={a5_res.prediction_id} "
-                                    f"ref={a5_res.accepted_snapshot_ref.lineage}:v{a5_res.accepted_snapshot_ref.version}"
+                                    f"snapshot_id={a5_res.snapshot_id} "
+                                    f"ref={a5_ref.lineage if a5_ref else '?'}:v{a5_ref.version if a5_ref else '?'} "
+                                    f"content_hash16={a5_hash16} "
+                                    f"value_bet={'yes' if a5_res.value_bet_row_id else 'no'}"
                                 )
                             elif a5_res.action == "noop":
-                                logger.info(f"A5 duplicate detected (no-op): fixture={db_match_id} existing v{a5_res.accepted_snapshot_ref.version}")
+                                a5_stats["noop"] += 1
+                                a5_ref = a5_res.accepted_snapshot_ref
+                                a5_hash16 = ((a5_ref.content_hash if a5_ref else "") or "")[:16]
+                                logger.info(
+                                    f"A5 duplicate detected (no-op, counter unchanged): fixture={db_match_id} "
+                                    f"existing snapshot_id={a5_res.snapshot_id} "
+                                    f"ref={a5_ref.lineage if a5_ref else '?'}:v{a5_ref.version if a5_ref else '?'} "
+                                    f"content_hash16={a5_hash16}"
+                                )
                             else:
+                                a5_stats["rejected"] += 1
                                 evidence = f" failed_evidence={','.join(failed_evidence)}" if failed_evidence else ""
-                                logger.error(f"A5 persist rejected (no write): fixture={db_match_id} reason={a5_res.failure_reason}{evidence}")
+                                logger.error(
+                                    f"A5 persist rejected (no write, fail-closed): fixture={db_match_id} "
+                                    f"snapshot_id={a5_res.snapshot_id} reason={a5_res.failure_reason}{evidence}"
+                                )
                         else:
                             # Legacy independent-write path (pre-A5).
                             # Insert full multi-market probability payload
@@ -343,14 +372,42 @@ def run_pipeline():
                                     "created_at": datetime.now(timezone.utc).isoformat()
                                 }).execute()
                 except Exception as fixture_error:
-                    logger.error(
-                        f"⚠️ Fixture sync warning ({league} | {locals().get('h_name', '?')} vs {locals().get('a_name', '?')}): {fixture_error}"
-                    )
+                    # D8.5: classify the fixture failure by A5 involvement so the
+                    # cron log is grep-able and the A5 transaction outcome is explicit.
+                    if a5_attempt:
+                        a5_stats["fixture_errors"] += 1
+                        logger.error(
+                            f"⚠️ A5 fixture failure (whole-transaction path; ledger "
+                            f"allocation A+B rolled back with C per A5-D7): "
+                            f"{league} | {locals().get('h_name', '?')} vs {locals().get('a_name', '?')}: {fixture_error}"
+                        )
+                    else:
+                        logger.error(
+                            f"⚠️ Fixture sync warning ({league} | {locals().get('h_name', '?')} vs {locals().get('a_name', '?')}): {fixture_error}"
+                        )
                     continue
 
         except Exception as e:
             logger.error(f"⚠️ League sync interruption loop warning ({league}): {str(e)}")
             continue
+
+    # D8.5: A5 cycle outcome is part of the verifiable operational state —
+    # one summary line per nightly run (absent/zero in legacy mode).
+    if a5_enabled:
+        logger.info(
+            "A5 cycle summary: "
+            f"persist={a5_stats['persist']} noop={a5_stats['noop']} "
+            f"rejected={a5_stats['rejected']} fixture_errors={a5_stats['fixture_errors']} "
+            f"mode=a5"
+        )
+        if a5_stats["rejected"] > 0 or a5_stats["fixture_errors"] > 0:
+            logger.warning(
+                "A5 cycle completed with non-clean outcomes; review "
+                f"rejected={a5_stats['rejected']} fixture_errors={a5_stats['fixture_errors']} "
+                "against the D8.8 scenario matrix before the next run."
+            )
+    else:
+        logger.info("A5 cycle summary: mode=legacy (A5 path skipped; counters untouched)")
 
     logger.info("✅ All Multiple Betting Markets Processed and Synced!")
 

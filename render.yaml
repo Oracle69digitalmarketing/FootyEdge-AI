@@ -17,19 +17,17 @@ services:
       - key: CRON_SECRET_TOKEN
         generateValue: true
 
-  - type: cron
-    name: footyedge-ai-analytics-worker
-    env: python
-    plan: free
-    schedule: "0 2 * * *" # Triggers automatically at 2:00 AM every night
-    buildCommand: "pip install -r requirements.txt"
-    startCommand: "python prediction_pipeline.py"
-    envVars:
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_KEY
-        sync: false
-      - key: ODDS_API_KEY
-        sync: false
-      - key: API_FOOTBALL_KEY
-        sync: false
+# D8.6 — SINGLE SCHEDULING OWNER (A5 production readiness):
+# The prediction pipeline, settlement, and weekly backup are owned by the
+# in-process BackgroundScheduler in api.py (jobs: nightly_prediction_sync
+# 02:00, daily_settlement 05:00, weekly_database_backup sun 03:00).
+# The previous separate Render cron service
+# (footyedge-ai-analytics-worker, `python prediction_pipeline.py`, "0 2 * * *")
+# ran the SAME pipeline at the SAME time as the web scheduler — two runners,
+# one allocator. That race doubled provider fetches and, under A5, put two
+# competing transactions against the allocator at every fixture (DB idempotency
+# prevents duplicate rows, but the race burns quota, splits cron logs, and
+# widens the 40001 retry window). It is removed here.
+# If a dedicated worker is ever reintroduced, the in-process job must be
+# disabled FIRST (single-owner invariant — enforced by
+# tests/test_render_yaml_single_owner.py).
